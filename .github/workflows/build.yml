@@ -1,0 +1,37 @@
+name: Mobile Dive IPA
+on: [push, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: PallavAg/mobile-dive
+          ref: 24a3bb13ecf214778430eee8c4b5f447b47b5d44
+          persist-credentials: false
+      - name: Prepare
+        run: |
+          set -eo pipefail
+          dev=$(ls -d /Applications/Xcode_27*.app | sort -V | tail -1)
+          sudo xcode-select -s "$dev/Contents/Developer"
+          xcodebuild -version
+          which xcodegen || brew install xcodegen
+          rustup toolchain install 1.95.0 --profile minimal --target aarch64-apple-ios
+          RUSTUP_TOOLCHAIN=1.95.0 FLIGHT_FETCH_LOCKED=1 bash Tools/prepare.sh
+      - name: Build and package
+        run: |
+          set -eo pipefail
+          xcodebuild -quiet -project build/TestFlight/src/MobileDive.xcodeproj -scheme MobileDive -configuration Release -destination 'generic/platform=iOS' -derivedDataPath "$PWD/dd" CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build
+          mkdir Payload
+          ditto dd/Build/Products/Release-iphoneos/MobileDive.app Payload/MobileDive.app
+          test -f Payload/MobileDive.app/MobileDive
+          test "$(find Payload -name '*.appex' | wc -l)" -eq 2
+          zip -qry MobileDive.ipa Payload
+          shasum -a 256 MobileDive.ipa
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MobileDive
+          path: MobileDive.ipa
