@@ -5,7 +5,7 @@ permissions:
 jobs:
   verify:
     runs-on: xcode-27
-    timeout-minutes: 25
+    timeout-minutes: 12
     steps:
       - uses: actions/checkout@v4
         with:
@@ -21,25 +21,54 @@ jobs:
       - name: Reproduce connected MD-21 on pinned sources
         run: bash Tests/Flight/Startup.sh --vpn-before
       - name: Verify Check connection with the actual provider and simulated OS
-        if: always()
+        if: success()
         run: bash Tests/Flight/Startup.sh --vpn
       - name: Offline tests
-        if: always()
+        if: success()
         run: make test
-      - name: Exercise Check connection in simulator when available
-        if: always()
+  simulator:
+    runs-on: xcode-27
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: PallavAg/mobile-dive
+          ref: 24a3bb13ecf214778430eee8c4b5f447b47b5d44
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          path: builder
+          persist-credentials: false
+      - name: Apply scoped VPN changes
+        run: git apply --check builder/vpn.patch && git apply builder/vpn.patch
+      - name: Prepare isolated test scheme
+        timeout-minutes: 3
+        run: |
+          set -eo pipefail
+          xcodebuild -version
+          which xcodegen || brew install xcodegen
+          sed '/^xcodegen generate/ q' Tests/Flight/run.sh > Tests/Flight/stage.sh
+          echo 'echo "UITEST=$d" >> "$GITHUB_ENV"' >> Tests/Flight/stage.sh
+          bash Tests/Flight/stage.sh
+      - name: Boot a disposable iPhone simulator
+        timeout-minutes: 4
         run: |
           set -eo pipefail
           xcrun simctl list runtimes
           runtime=$(xcrun simctl list runtimes | awk '/^iOS 27/ && !/unavailable/ {print $NF;exit}')
-          if [[ -z "$runtime" ]]; then echo "No iOS 27 simulator runtime"; exit 0; fi
-          which xcodegen || brew install xcodegen
-          sed -e "s/com.apple.CoreSimulator.SimRuntime.iOS-27-2/$runtime/" \
-              -e '/^tests=(/c\
-          tests=(testCheckCannotStartSharing)
-          ' -e '/^for state in guest /,/^done$/d' Tests/Flight/run.sh > Tests/Flight/check-ui.sh
-          FLIGHT_SIMS=1 bash Tests/Flight/check-ui.sh
+          test -n "$runtime"
+          sim=$(xcrun simctl create 'Mobile Dive check' com.apple.CoreSimulator.SimDeviceType.iPhone-18-Pro "$runtime")
+          echo "SIMULATOR=$sim" >> "$GITHUB_ENV"
+          xcrun simctl bootstatus "$sim" -b
+      - name: Click Settings, Connection, Check connection and verify result
+        timeout-minutes: 5
+        run: |
+          set -eo pipefail
+          cd "$UITEST"
+          xcodebuild test -scheme FlightTests -project FlightTests.xcodeproj -configuration Debug -destination "platform=iOS Simulator,id=$SIMULATOR" -derivedDataPath "$UITEST/Derived" -parallel-testing-enabled NO -only-testing:Checks/UI/testCheckCannotStartSharing CODE_SIGNING_ALLOWED=NO | tee check.log
+          grep -E 'Test Case .*testCheckCannotStartSharing.* passed' check.log
   build:
+    if: github.event_name == 'workflow_dispatch'
     runs-on: xcode-27
     timeout-minutes: 60
     steps:
