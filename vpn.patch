@@ -1,0 +1,577 @@
+diff --git a/Docs/Troubleshooting.md b/Docs/Troubleshooting.md
+index bd23afa..d313f1e 100644
+--- a/Docs/Troubleshooting.md
++++ b/Docs/Troubleshooting.md
+@@ -173,6 +173,15 @@ Mobile Dive couldn’t confirm that Mobile Dive Local is off.
+ 1. In Settings → General → VPN & Device Management → VPN, turn off Mobile Dive Local.
+ 2. Come back and try again.
+ 
++### MD-24
++
++**The VPN extension didn’t respond**
++
++iOS reported a connection. Mobile Dive could not confirm its local route or get an acknowledgement for a port change or search. A VPN icon alone cannot confirm either.
++
++1. Open Mobile Dive and tap **Check connection** again.
++2. Check **Details** for a missing reply, a timeout or a command failure. For an independent build, verify that the app and VPN extension each have a matching App ID and a profile allowing packet tunnels.
++
+ ## Opening controls
+ 
+ ### MD-30
+diff --git a/Tests/Flight/Faults.swift b/Tests/Flight/Faults.swift
+index adfd5b4..0f58e37 100644
+--- a/Tests/Flight/Faults.swift
++++ b/Tests/Flight/Faults.swift
+@@ -3,6 +3,7 @@ import Foundation
+ /// Offline checks of the failure catalogue, port choice and connection plan.
+ /// The driver, route and lookup are local stand-ins.
+ @MainActor final class RecoveryTunnel {
++    let providerStatus="test", fallbackPort:UInt16?=nil
+     var connected=true, shared=false, displaced=false
+     var followed=[UInt16](), searches=[Bool](), starts=[UInt16](), closed=0
+     static var made=[RecoveryTunnel]()
+diff --git a/Tests/Flight/Startup.sh b/Tests/Flight/Startup.sh
+index 147bc6d..c415981 100755
+--- a/Tests/Flight/Startup.sh
++++ b/Tests/Flight/Startup.sh
+@@ -157,6 +157,7 @@ struct FlightScene {let valid:Bool;var pid:Int32?;var reason:String?}
+ }
+ @MainActor enum PhoneMind {enum shared {static let again:Date?=nil}}
+ @MainActor class RecoveryTunnel {
++    let providerStatus="test", fallbackPort:UInt16?=nil
+     func close()async->Bool {trace.append("route-off");return true}
+     var connected:Bool {scenario != .routeLost}
+     let shared=false,displaced=false
+@@ -192,6 +193,30 @@ SWIFT
+ sed -n '/^    func start(){/,/^    private func present(_ id:UUID/p' iOS/App/FlightLive.swift | sed '$d' >> "$swiftfile"
+ echo '}' >> "$swiftfile"
+ cat iOS/App/StartGate.swift >> "$swiftfile"
++if [[ "${1:-}" == --vpn* ]]; then
++    # Replace the NetworkExtension boundary only. Run the same entry point,
++    # connection plan, tunnel, provider and route on both sides of the fix.
++    sed '/^@MainActor class RecoveryTunnel {/,/^}/d' "$swiftfile" > "$work/Entry.swift"
++    app=iOS/App
++    if [[ "$1" == --vpn-before ]]; then
++        app="$work"
++        for file in RecoveryTunnel FlightConnector; do
++            git show "24a3bb13ecf214778430eee8c4b5f447b47b5d44:iOS/App/$file.swift" > "$work/$file.swift"
++        done
++    fi
++    sed '/import NetworkExtension/d' "$app/RecoveryTunnel.swift" > "$work/Tunnel.swift"
++    sed '/import NetworkExtension/d' iOS/Route/PacketTunnelProvider.swift > "$work/Provider.swift"
++    swiftc -swift-version 5 -O -D DIVE_FLIGHT -parse-as-library \
++        iOS/App/{Brain,FlightOpening,FlightFault,FlightSupport,ScreenPose}.swift \
++        "$app/FlightConnector.swift" iOS/Route/RecoveryRoute.swift "$work"/{Entry,Tunnel,Provider}.swift \
++        Tests/Flight/VPN.swift -o "$work/vpn"
++    if [[ "$1" == --vpn-before ]]; then
++        "$work/vpn" before
++    else
++        "$work/vpn"
++    fi
++    exit
++fi
+ cat >> "$swiftfile" <<'SWIFT'
+ 
+ @main struct Run {
+diff --git a/iOS/App/FlightConnector.swift b/iOS/App/FlightConnector.swift
+index 66407cf..19ef71a 100644
+--- a/iOS/App/FlightConnector.swift
++++ b/iOS/App/FlightConnector.swift
+@@ -44,6 +44,7 @@ import Foundation
+         finding.localNetworkDenied=hints.denied
+         finding.developerMode=DeveloperMode.enabled()
+         path.fact("Route",route.shared ? "your VPN":"Mobile Dive Local")
++        if !route.shared {path.fact("VPN extension",route.providerStatus)}
+         if route.displaced {path.fact("Other VPN","was connected")}
+         path.fact("Developer Mode",finding.developerMode.map{$0 ? "on":"off"} ?? "not reported")
+         path.fact("Pairing service",hints.denied ? "Local Network is off" :
+@@ -91,12 +92,13 @@ import Foundation
+     }
+     private func knock(_ port:UInt16,_ pairing:Data) async throws -> FlightAttempt {
+         try alive()
+-        await route.follow(port)
++        try await route.follow(port)
++        try alive()
+         path.mark("opening")
+         let result=await driver.open(pairing,port:port)
+-        try host.check()
++        try alive()
+         let mask=await route.progress()
+-        try host.check()
++        try alive()
+         path.mark(result.opening.rawValue,mask,note:result.line)
+         if result.opening == .silent {occupied.insert(port)}
+         // Keep the try that says the most. Silence means something answered.
+@@ -105,7 +107,9 @@ import Foundation
+     }
+     private func doors(_ pairing:Data) async throws -> FlightAttempt {
+         var last=finding.last
+-        for port in FlightPort.order(hints,remembered:FlightPort.remembered()) where !occupied.contains(port) {
++        var ports=FlightPort.order(hints,remembered:FlightPort.remembered())
++        if let first=route.fallbackPort {ports=[first]+ports.filter{$0 != first}}
++        for port in ports where !occupied.contains(port) {
+             last=try await knock(port,pairing)
+             if !last.opening.wrongDoor {return last}
+         }
+@@ -120,11 +124,12 @@ import Foundation
+         try alive()
+         host.say("Finding where iOS moved its controls…")
+         path.mark("search")
+-        await route.search(true)
++        try await route.search(true)
++        try alive()
+         // Greet the silent ports once more too. The service itself can be slow
+         // for a moment, and skipping it would hide the only right answer.
+         let result=await driver.sweep(skipping:[])
+-        await route.search(false)
++        try await route.search(false)
+         finding.searched=true
+         try host.check()
+         path.mark(result.port == nil ? "search-empty":"search-found",note:"\(result.tried) ports \(result.milliseconds) ms")
+diff --git a/iOS/App/FlightFault.swift b/iOS/App/FlightFault.swift
+index 2d88b57..33a24a1 100644
+--- a/iOS/App/FlightFault.swift
++++ b/iOS/App/FlightFault.swift
+@@ -88,6 +88,10 @@ extension FlightFault {
+         steps: ["Open **Settings › General › VPN & Device Management › VPN**.",
+                 "Turn off **Mobile Dive Local**.",
+                 "Come back and try again."])
++    static let vpnProvider = Self(code: 24, title: "The VPN extension didn’t respond",
++        message: "iOS reported a connection, but Mobile Dive couldn’t confirm the local route or a change to it.",
++        steps: ["Open Mobile Dive and tap **Check connection** again.",
++                "If this keeps happening, check **Details** and verify the app and VPN extension were signed for their own bundle IDs."])
+ 
+     // MARK: 30–39 Opening controls
+     static let cellular = Self(code: 30, title: "Start once without cellular",
+@@ -276,7 +280,7 @@ extension FlightFault {
+ 
+     /// Every fixed entry, for tests and for checking the guide.
+     static let all: [Self] = [.localNetwork, .pairWiFi, .pairTimeout, .pairDeclined, .pairLocked, .pairSaved, .pairSetup,
+-        .vpnPermission, .vpnStart, .vpnLost, .vpnStop,
++        .vpnPermission, .vpnStart, .vpnLost, .vpnStop, .vpnProvider,
+         .cellular, .notFound, .occupied, .pairingRejected, .identity, .verification, .tunnel, .services, .locked, .internalProblem,
+         .developerMode, .supportWiFi, .download, .storage, .integrity, .request, .apple, .denied, .install, .settling, .existing, .inventory, .paused,
+         .foreground, .panelOpen, .networkChange, .home, .setupTimeout, .restoreCellular,
+diff --git a/iOS/App/FlightPort.swift b/iOS/App/FlightPort.swift
+index 0d59ad3..65227c4 100644
+--- a/iOS/App/FlightPort.swift
++++ b/iOS/App/FlightPort.swift
+@@ -135,6 +135,23 @@ enum LoopbackProbe {
+     /// iOS keeps tunnels of its own. Most have no IPv4 address, and the rest use
+     /// 192.0.0.0/24, which is reserved for translating IPv4 on cellular.
+     static func hasVPN() -> Bool { tunnels().contains(where: isVPN) }
++    /// A UDP connect selects the source address without sending a datagram.
++    /// Require both the up tunnel interface and its selection for our one peer.
++    static func usesLocalRoute(port: UInt16) -> Bool {
++        guard FlightPort.valid(port), tunnels().contains([10, 7, 0, 2]) else { return false }
++        let fd = socket(AF_INET, SOCK_DGRAM, 0)
++        guard fd >= 0 else { return false }
++        defer { close(fd) }
++        var remote = sockaddr_in(), local = sockaddr_in()
++        var size = socklen_t(MemoryLayout<sockaddr_in>.size)
++        remote.sin_len = UInt8(size)
++        remote.sin_family = sa_family_t(AF_INET)
++        remote.sin_port = port.bigEndian
++        guard inet_pton(AF_INET, peer, &remote.sin_addr) == 1,
++              name(&remote, { connect(fd, $0, size) }) == 0,
++              name(&local, { getsockname(fd, $0, &size) }) == 0 else { return false }
++        return local.sin_addr.s_addr == inet_addr("10.7.0.2")
++    }
+     static func isVPN(_ address: [UInt8]) -> Bool {
+         address.count == 4 && Array(address.prefix(3)) != [192, 0, 0] && address != [10, 7, 0, 2]
+     }
+diff --git a/iOS/App/RecoveryTunnel.swift b/iOS/App/RecoveryTunnel.swift
+index 0142463..5f24519 100644
+--- a/iOS/App/RecoveryTunnel.swift
++++ b/iOS/App/RecoveryTunnel.swift
+@@ -8,7 +8,13 @@ import Foundation
+ /// VPN they already run returns 10.7.0.1 to this phone, use it as it is.
+ @MainActor final class RecoveryTunnel {
+     static let providerID=(Bundle.main.bundleIdentifier ?? "io.github.pallavag.skydive.live")+".route"
++    // Keep the configuration owner alive until its last status change.
++    private var owner:NETunnelProviderManager?
+     private var session:NETunnelProviderSession?
++    private var configuredPort:UInt16?
++    private(set) var fallbackPort:UInt16?
++    private(set) var providerStatus="pending"
++    private var messageStatus="no probe"
+     private(set) var shared=false
+     /// Another VPN was up when ours started, so iOS has disconnected it.
+     private(set) var displaced=false
+@@ -43,9 +49,10 @@ import Foundation
+         // Never replace a live session or disturb a different provider.
+         if let prior=session {
+             guard await Self.settle(prior) else {throw FlightFault.vpnStop}
+-            session=nil
++            session=nil;owner=nil
+         }
+         shared=false
++        configuredPort=nil;fallbackPort=nil;providerStatus="pending"
+         let manager:NETunnelProviderManager
+         do {
+             let current=try await Self.existing()
+@@ -95,7 +102,10 @@ import Foundation
+         catch is CancellationError {throw CancellationError()}
+         catch {throw FlightFault.vpnPermission.traced(Self.describe(error))}
+         try Task.checkCancellation()
+-        guard let connection=manager.connection as? NETunnelProviderSession else {throw FlightFault.vpnStart}
++        guard let connection=manager.connection as? NETunnelProviderSession else {
++            throw FlightFault.vpnStart.traced("no provider session")
++        }
++        owner=manager
+         session=connection
+         // Register before startTunnel so a fast connection cannot race the
+         // observer. A missed notification only delays us until the next tick.
+@@ -114,27 +124,48 @@ import Foundation
+             NotificationCenter.default.removeObserver(observer)
+             signal.finish()
+         }
+-        let began=ContinuousClock.now
++        var beganConnecting=false
++        var probes=0
+         do {try connection.startTunnel(options:["session":UUID().uuidString as NSString,"service":NSNumber(value:service)])}
+-        catch {throw FlightFault.vpnStart.traced(Self.describe(error))}
++        catch {throw FlightFault.vpnStart.traced("startTunnel · "+Self.describe(error))}
+         signal.yield(())
+         for await _ in updates {
+             try Task.checkCancellation()
+             if connection.status == .connected {
+                 #if DIVE_FLIGHT
+-                // The provider answers only after its route and packet reader
+-                // are installed. A status transition alone isn't sufficient.
+-                let ready=await progress() >= 0
++                let mask=await progress()
+                 try Task.checkCancellation()
+                 guard connection.status == .connected else {throw FlightFault.vpnLost}
+-                if !ready {continue}
++                if mask >= 0 {
++                    providerStatus="connected · status \(mask)"
++                } else {
++                    // IPC can fail independently of packet delivery. Only try
++                    // the requested service if iOS selected our host route.
++                    // The connector still has to verify the paired service.
++                    probes+=1
++                    guard probes>=3, LoopbackProbe.usesLocalRoute(port:service) else {continue}
++                    fallbackPort=service
++                    providerStatus="connected · \(messageStatus) · local route"
++                }
++                configuredPort=service
+                 #endif
+                 return
+             }
+-            if ContinuousClock.now-began >= .milliseconds(1350), Self.idle(connection) {break}
++            // An initial disconnected snapshot may outlive the startup request.
++            if !Self.idle(connection) {beganConnecting=true}
++            else if beganConnecting {break}
+         }
+         try Task.checkCancellation()
+-        throw FlightFault.vpnStart.traced(await Self.reason(connection))
++        #if DIVE_FLIGHT
++        if connection.status == .connected {
++            throw FlightFault.vpnProvider.traced("connected · \(messageStatus) · no confirmed route")
++        }
++        #endif
++        let status=connection.status.rawValue
++        if Self.idle(connection) {
++            throw FlightFault.vpnStart.traced("status \(status) · "+(await Self.reason(connection)))
++        }
++        throw FlightFault.vpnStart.traced("startup timeout · status \(status)")
+     }
+     /// Apple's error domain and number, never its text.
+     nonisolated private static func describe(_ error:Error)->String {
+@@ -144,7 +175,7 @@ import Foundation
+     private static func reason(_ connection:NEVPNConnection) async -> String {
+         await withCheckedContinuation { reply in
+             connection.fetchLastDisconnectError { error in
+-                reply.resume(returning:error.map(describe) ?? "status \(connection.status.rawValue)")
++                reply.resume(returning:error.map(describe) ?? "no disconnect error")
+             }
+         }
+     }
+@@ -155,7 +186,7 @@ import Foundation
+         guard let connection=session else {return true}
+         connection.stopVPNTunnel()
+         guard await Self.settle(connection) else {return false}
+-        if session === connection {session=nil}
++        if session === connection {session=nil;owner=nil}
+         return true
+     }
+     func remove() async throws {
+@@ -176,44 +207,70 @@ extension RecoveryTunnel {
+     func progress() async -> Int {
+         guard !shared else { return -4 }
+         guard connected else { return -1 }
+-        guard let packet=await send([0x44,1]), packet.count==2, packet.first==1, let mask=packet.last else { return -2 }
++        guard let packet=await send([0x44,1]) else {return -2}
++        guard packet.count==2, packet.first==1, let mask=packet.last else {
++            messageStatus="invalid status reply"
++            return -2
++        }
+         return Int(mask)
+     }
+     /// Point our own route at the port the pairing service is using.
+-    func follow(_ port:UInt16) async {
++    func follow(_ port:UInt16) async throws {
+         guard !shared else { return }
+-        _=await send([0x44,2,UInt8(port>>8),UInt8(truncatingIfNeeded:port)])
++        if configuredPort==port {
++            if fallbackPort != nil && !LoopbackProbe.usesLocalRoute(port:port) {
++                throw FlightFault.vpnProvider.traced("local route disappeared")
++            }
++            return
++        }
++        configuredPort=nil
++        try await command([0x44,2,UInt8(port>>8),UInt8(truncatingIfNeeded:port)])
++        configuredPort=port
++        fallbackPort=nil
+     }
+     /// Let the port search greet this phone's other high ports. The extension
+     /// also ends this by itself after 45 seconds.
+-    func search(_ on:Bool) async {
++    func search(_ on:Bool) async throws {
+         guard !shared else { return }
+-        _=await send([0x44,3,on ? 1:0])
++        try await command([0x44,3,on ? 1:0])
++    }
++    private func command(_ bytes:[UInt8]) async throws {
++        for _ in 0..<2 {
++            try Task.checkCancellation()
++            let reply=await send(bytes)
++            try Task.checkCancellation()
++            guard connected else {throw FlightFault.vpnLost}
++            if reply==Data([1,bytes[1]]) {return}
++            if reply != nil {messageStatus="invalid command reply"}
++        }
++        throw FlightFault.vpnProvider.traced("connected · command \(bytes[1]) · \(messageStatus)")
+     }
+     private func send(_ bytes:[UInt8]) async -> Data? {
+         guard let current=session, current.status == .connected else { return nil }
+-        return await withCheckedContinuation { completion in
++        let result:(Data?,String)=await withCheckedContinuation { completion in
+             let reply=FlightRouteReply(completion)
+             do {
+                 try current.sendProviderMessage(Data(bytes)) { packet in
+-                    Task { @MainActor in reply.finish(packet) }
++                    Task { @MainActor in reply.finish(packet,packet == nil ? "nil reply":"reply") }
+                 }
+-            } catch { reply.finish(nil); return }
++            } catch { reply.finish(nil,"send · "+Self.describe(error)); return }
+             Task { @MainActor in
+                 try? await Task.sleep(for:.milliseconds(400))
+-                reply.finish(nil)
++                reply.finish(nil,"reply timeout")
+             }
+         }
++        messageStatus=result.1
++        return result.0
+     }
+ }
+ 
+ @MainActor private final class FlightRouteReply {
+-    var completion:CheckedContinuation<Data?,Never>?
+-    init(_ completion:CheckedContinuation<Data?,Never>){self.completion=completion}
+-    func finish(_ packet:Data?) {
++    var completion:CheckedContinuation<(Data?,String),Never>?
++    init(_ completion:CheckedContinuation<(Data?,String),Never>){self.completion=completion}
++    func finish(_ packet:Data?,_ status:String) {
+         guard let resume=completion else {return}
+         completion=nil
+-        resume.resume(returning:packet)
++        resume.resume(returning:(packet,status))
+     }
+ }
+ #endif
+diff --git a/iOS/App/SelfCheck.swift b/iOS/App/SelfCheck.swift
+index d54e676..ada22ab 100644
+--- a/iOS/App/SelfCheck.swift
++++ b/iOS/App/SelfCheck.swift
+@@ -121,7 +121,7 @@ private func save(_ value: [String: Any]) {
+         let tunnel = RecoveryTunnel(), driver = FlightDriver()
+         do {
+             try await tunnel.start()
+-            await tunnel.search(true)
++            try await tunnel.search(true)
+             let found = await driver.sweep(skipping: [])
+             note("searchFound", "\(found.port ?? 0) after \(found.tried) ports in \(found.milliseconds) ms")
+             let port = found.port ?? FlightPort.usual
+@@ -129,7 +129,7 @@ private func save(_ value: [String: Any]) {
+             note("searchWhole", "\(empty.port ?? 0) after \(empty.tried) ports in \(empty.milliseconds) ms, other listeners \(empty.answeredForAll ? "all" : "few")")
+             // 5. Cancelling during a silent wait.
+             start = .now
+-            await tunnel.search(true)
++            try await tunnel.search(true)
+             if let silent = Self.port(listener) {
+                 async let blocked = driver.open(pairing, port: silent)
+                 try await Task.sleep(for: .milliseconds(300))
+diff --git a/iOS/project.yml b/iOS/project.yml
+index 2fb7066..b5d2214 100644
+--- a/iOS/project.yml
++++ b/iOS/project.yml
+@@ -16,7 +16,7 @@ settings:
+     ENABLE_DEBUG_DYLIB: NO
+     SUPPORTS_MACCATALYST: NO
+     MARKETING_VERSION: '1.0'
+-    CURRENT_PROJECT_VERSION: "43"
++    CURRENT_PROJECT_VERSION: "44"
+     ENABLE_USER_SCRIPT_SANDBOXING: YES
+     DEAD_CODE_STRIPPING: YES
+ targets:
+diff --git a/Tests/Flight/VPN.swift b/Tests/Flight/VPN.swift
+new file mode 100644
+index 0000000..90bfec4
+--- /dev/null
++++ b/Tests/Flight/VPN.swift
+@@ -0,0 +1,153 @@
++// Offline NetworkExtension boundary for Startup.sh --vpn. No profiles or sockets.
++import Foundation
++
++enum Trial: String, CaseIterable {
++    case normal, noIPC, delayedStatus, lost, denied, rejected, command, search, noRoute, cancel
++}
++@MainActor var trial=Trial.normal
++@MainActor enum LoopbackProbe {
++    static func hasVPN()->Bool {false}
++    static func returns() async -> Bool {false}
++    static func usesLocalRoute(port:UInt16)->Bool {
++        precondition(port==49152)
++        return trial != .noRoute
++    }
++}
++extension Notification.Name {
++    static let NEVPNStatusDidChange=Notification.Name("test-vpn")
++}
++struct NEIPv4Route {
++    let destinationAddress:String, subnetMask:String
++}
++final class NEIPv4Settings {
++    var includedRoutes=[NEIPv4Route]()
++    init(addresses:[String],subnetMasks:[String]) {
++        precondition(addresses==["10.7.0.2"] && subnetMasks==["255.255.255.255"])
++    }
++}
++final class NEPacketTunnelNetworkSettings {
++    var ipv4Settings:NEIPv4Settings?, mtu=0
++    init(tunnelRemoteAddress:String){precondition(tunnelRemoteAddress=="10.7.0.1")}
++}
++enum NEProviderStopReason {case user}
++class NEPacketTunnelProvider {
++    final class Flow {
++        var reading=false
++        func readPackets(_ read:([Data],[NSNumber])->Void){reading=true}
++        func writePackets(_ packets:[Data],withProtocols:[NSNumber])->Bool {true}
++    }
++    let packetFlow=Flow()
++    func startTunnel(options:[String:NSObject]?,completionHandler:@escaping @Sendable (Error?)->Void){}
++    func stopTunnel(with reason:NEProviderStopReason,completionHandler:@escaping @Sendable ()->Void){}
++    func handleAppMessage(_ data:Data,completionHandler:(@Sendable (Data?)->Void)?=nil){}
++    func setTunnelNetworkSettings(_ settings:NEPacketTunnelNetworkSettings,_ reply:(Error?)->Void){
++        let routes=settings.ipv4Settings!.includedRoutes
++        precondition(routes.count==1 && routes[0].destinationAddress=="10.7.0.1" && routes[0].subnetMask=="255.255.255.255")
++        reply(nil)
++    }
++    func cancelTunnelWithError(_ error:Error){preconditionFailure()}
++}
++final class NETunnelProviderProtocol {
++    var providerBundleIdentifier:String?,serverAddress:String?,disconnectOnSleep=false
++}
++@MainActor final class NETunnelProviderManager {
++    var protocolConfiguration:Any?,localizedDescription:String?
++    var isEnabled=false,isOnDemandEnabled=false
++    let connection:NEVPNConnection=NETunnelProviderSession()
++    static func loadAllFromPreferences() async throws -> [NETunnelProviderManager] {[]}
++    func saveToPreferences() async throws {
++        let config=protocolConfiguration as! NETunnelProviderProtocol
++        precondition(config.providerBundleIdentifier==RecoveryTunnel.providerID && isEnabled && !isOnDemandEnabled)
++    }
++    func loadFromPreferences() async throws {}
++    func removeFromPreferences() async throws {}
++}
++@MainActor class NEVPNConnection:NSObject {
++    enum Status:Int {case invalid,disconnected,connecting,connected,disconnecting}
++    var status=Status.disconnected
++    func stopVPNTunnel(){status = .disconnected}
++    func fetchLastDisconnectError(_ reply:(Error?)->Void){reply(nil)}
++}
++@MainActor final class NETunnelProviderSession:NEVPNConnection {
++    let provider=PacketTunnelProvider()
++    func startTunnel(options:[String:NSObject]) throws {
++        if trial == .denied {throw NSError(domain:"test.start",code:1)}
++        if trial != .delayedStatus {status = .connecting}
++        provider.startTunnel(options:options){ [self] error in
++            precondition(error==nil)
++            Task { @MainActor in
++                precondition(self.provider.packetFlow.reading)
++                if trial == .delayedStatus {try? await Task.sleep(for:.seconds(2))}
++                self.status = .connected
++                trace.append("provider-connected")
++                NotificationCenter.default.post(name:.NEVPNStatusDidChange,object:self)
++            }
++        }
++    }
++    func sendProviderMessage(_ data:Data,responseHandler:@escaping (Data?)->Void) throws {
++        let mode=trial
++        provider.handleAppMessage(data) { reply in
++            precondition(reply?.count==2 && reply?.first==1)
++            Task { @MainActor in
++                if mode == .lost {self.status = .disconnected}
++                if mode == .cancel {return}
++                if mode == .command && data[1]==2 {responseHandler(Data([1,3]));return}
++                if mode == .search && data[1]==3 {responseHandler(nil);return}
++                responseHandler([.noIPC,.noRoute,.rejected].contains(mode) ? nil : reply)
++            }
++        }
++    }
++    override func stopVPNTunnel(){
++        status = .disconnecting
++        provider.stopTunnel(with:.user) { [self] in
++            Task { @MainActor in self.status = .disconnected }
++        }
++    }
++}
++@main @MainActor struct VPNChecks {
++    static func main() async {
++        let before=CommandLine.arguments.contains("before")
++        for mode in Trial.allCases where !before || mode == .noIPC {
++            trial=mode
++            trace=[]
++            FlightDriver.attempt=0
++            switch mode {
++            case .rejected: scenario = .rejectedPair
++            case .command: scenario = .silentPort
++            case .search: scenario = .refused
++            default: scenario = .goodCheck
++            }
++            let app=Startup()
++            app.signedIn=false
++            let start=ContinuousClock.now
++            app.checkConnection()
++            if mode == .cancel {
++                while !trace.contains("provider-connected") {await Task.yield()}
++                app.call?.cancel()
++            }
++            await app.call?.value
++            let elapsed=ContinuousClock.now-start
++            print(before ? "BEFORE":"AFTER",mode.rawValue,elapsed,trace,app.fault?.label ?? "-",app.fault?.trace ?? "-")
++            let opened=trace.contains("open")
++            let code=app.fault?.code
++            if before {
++                precondition(trace.contains("provider-connected") && !opened && code==21 && elapsed >= .seconds(11))
++            } else {
++                switch mode {
++                case .normal,.noIPC,.delayedStatus:
++                    precondition(app.checked && opened && trace.last=="check-passed" && code==nil)
++                case .lost:precondition(!opened && code==22)
++                case .denied:precondition(!opened && code==21)
++                case .rejected:precondition(opened && code==33 && !app.checked)
++                case .command:precondition(FlightDriver.attempt==1 && code==24)
++                case .search:precondition(!trace.contains("search") && code==24)
++                case .noRoute:precondition(!opened && code==24)
++                case .cancel:precondition(!opened && code==nil && trace.last=="stop")
++                }
++            }
++            let off=await app.tunnel!.close()
++            precondition(off && !app.tunnel!.connected)
++            print("PASS",mode.rawValue,"closed")
++        }
++    }
++}

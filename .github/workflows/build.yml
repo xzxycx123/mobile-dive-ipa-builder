@@ -3,6 +3,42 @@ on: [push, workflow_dispatch]
 permissions:
   contents: read
 jobs:
+  verify:
+    runs-on: xcode-27
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: PallavAg/mobile-dive
+          ref: 24a3bb13ecf214778430eee8c4b5f447b47b5d44
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          path: builder
+          persist-credentials: false
+      - name: Apply scoped VPN changes
+        run: git apply --check builder/vpn.patch && git apply builder/vpn.patch
+      - name: Reproduce connected MD-21 on pinned sources
+        run: bash Tests/Flight/Startup.sh --vpn-before
+      - name: Verify Check connection with the actual provider and simulated OS
+        if: always()
+        run: bash Tests/Flight/Startup.sh --vpn
+      - name: Offline tests
+        if: always()
+        run: make test
+      - name: Exercise Check connection in simulator when available
+        if: always()
+        run: |
+          set -eo pipefail
+          xcrun simctl list runtimes
+          runtime=$(xcrun simctl list runtimes | awk '/^iOS 27/ && !/unavailable/ {print $NF;exit}')
+          if [[ -z "$runtime" ]]; then echo "No iOS 27 simulator runtime"; exit 0; fi
+          which xcodegen || brew install xcodegen
+          sed -e "s/com.apple.CoreSimulator.SimRuntime.iOS-27-2/$runtime/" \
+              -e '/^tests=(/c\
+          tests=(testCheckCannotStartSharing)
+          ' -e '/^for state in guest /,/^done$/d' Tests/Flight/run.sh > Tests/Flight/check-ui.sh
+          FLIGHT_SIMS=1 bash Tests/Flight/check-ui.sh
   build:
     runs-on: xcode-27
     timeout-minutes: 60
@@ -12,6 +48,12 @@ jobs:
           repository: PallavAg/mobile-dive
           ref: 24a3bb13ecf214778430eee8c4b5f447b47b5d44
           persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          path: builder
+          persist-credentials: false
+      - name: Apply scoped VPN changes
+        run: git apply --check builder/vpn.patch && git apply builder/vpn.patch
       - name: Prepare
         run: |
           set -eo pipefail
@@ -27,6 +69,12 @@ jobs:
           ditto dd/Build/Products/Release-iphoneos/MobileDive.app Payload/MobileDive.app
           test -f Payload/MobileDive.app/MobileDive
           test "$(find Payload -name '*.appex' | wc -l)" -eq 2
+          app=Payload/MobileDive.app
+          route="$app/PlugIns/MobileDiveRoute.appex"
+          test "$(plutil -extract CFBundleVersion raw "$app/Info.plist")" = 44
+          test "$(plutil -extract CFBundleIdentifier raw "$route/Info.plist")" = "$(plutil -extract CFBundleIdentifier raw "$app/Info.plist").route"
+          test "$(plutil -extract NSExtension.NSExtensionPrincipalClass raw "$route/Info.plist")" = MobileDiveRoute.PacketTunnelProvider
+          test -z "$(find Payload -name '*.mobileprovision')"
           zip -qry MobileDive.ipa Payload
           shasum -a 256 MobileDive.ipa
       - uses: actions/upload-artifact@v4
