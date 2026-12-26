@@ -4,7 +4,7 @@ permissions:
   contents: read
 jobs:
   build:
-    runs-on: macos-26
+    runs-on: xcode-27
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
@@ -15,8 +15,6 @@ jobs:
       - name: Prepare
         run: |
           set -eo pipefail
-          dev=$(ls -d /Applications/Xcode_27*.app | sort -V | tail -1)
-          sudo xcode-select -s "$dev/Contents/Developer"
           xcodebuild -version
           which xcodegen || brew install xcodegen
           rustup toolchain install 1.95.0 --profile minimal --target aarch64-apple-ios
